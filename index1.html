@@ -1,0 +1,2044 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CareBridge1 - Prototype (Error Fix)</title>
+  
+  <!-- Load Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Load Firebase SDKs -->
+  <script type="module">
+    // --- Firebase 11.6.1 SDKs ---
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { 
+      getAuth, 
+      onAuthStateChanged,
+      signInWithEmailAndPassword,
+      createUserWithEmailAndPassword,
+      signOut
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { 
+      getFirestore, 
+      collection, 
+      addDoc, 
+      onSnapshot, 
+      doc, 
+      updateDoc, 
+      setDoc,
+      getDoc,
+      getDocs,
+      query,
+      where,
+      limit,
+      orderBy,
+      setLogLevel
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { 
+      getStorage, 
+      ref, 
+      uploadBytes, 
+      uploadBytesResumable,
+      getDownloadURL 
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-storage.js";
+
+    // --- Google AI Studio API Key ---
+    const GEMINI_API_KEY = "AIzaSyBwwQ0D4aKJNSCrqI3HZSPavwyisUo9a5g";
+  // Base URL for server-side functions (set this after you deploy functions).
+  // Example: https://us-central1-YOUR_PROJECT.cloudfunctions.net
+  const FUNCTIONS_BASE_URL = "";
+
+    // --- Application State ---
+    let appState = {
+      user: null, 
+      userId: null, 
+      userRole: null, 
+      userProfile: null, 
+      view: null, // 'login', 'patient', 'doctor', 'intern', 'my_records', 'my_profile', 'find_doctor', 'my_appointments'
+      analysisQueue: [],
+      patientRecords: [],
+      doctors: [], // For 'Find a Doctor'
+      appointments: [], // For 'My Appointments'
+      notifications: [], // For patient notification bell
+      isLoading: true,
+      error: null,
+      symptoms: '',
+      imageFile: null,
+      imagePreview: null,
+    };
+
+    // --- Firebase Configuration ---
+    const firebaseConfig = {
+      apiKey: "AIzaSyAGSyTR7qtnfmAazCONi4M3-0T7LUGxC1w",
+      authDomain: "carebridge1-10499.firebaseapp.com",
+      projectId: "carebridge1-10499",
+      storageBucket: "carebridge1-10499.firebasestorage.app",
+      messagingSenderId: "808313140179",
+      appId: "1:808313140179:web:0d92e8218a799e8fa5f526"
+    };
+    
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    
+    // --- Initialize Firebase ---
+    let app, auth, db, storage;
+    let analysisUnsubscribe = null; 
+    let appointmentsUnsubscribe = null;
+    let notificationsUnsubscribe = null; // Listener for notifications
+
+    try {
+      app = initializeApp(firebaseConfig);
+      auth = getAuth(app);
+      db = getFirestore(app);
+      storage = getStorage(app);
+      setLogLevel('debug');
+    } catch (e) {
+      console.error("Error initializing Firebase:", e);
+      appState.error = "Failed to initialize app. Please refresh.";
+      renderApp();
+    }
+
+    // --- State Management ---
+    function setState(newState) {
+      const oldState = { ...appState };
+      appState = { ...appState, ...newState };
+      renderApp(oldState);
+    }
+
+    // --- Error Handling ---
+    function renderError(message) {
+      setState({ error: message, isLoading: false });
+    }
+    
+    function clearError() {
+      setState({ error: null });
+    }
+
+    // --- DOM Elements ---
+    const appRoot = document.getElementById('app');
+
+    // --- Main Render Function ---
+    function renderApp(oldState = {}) {
+      const { view, isLoading, error } = appState;
+      
+      if (oldState.view !== view || appRoot.innerHTML === '') {
+        appRoot.innerHTML = ''; 
+        let viewElement;
+        switch(view) {
+          case 'login':
+            viewElement = createLoginScreen();
+            break;
+          case 'patient':
+            viewElement = createPatientDashboard();
+            break;
+          case 'intern':
+            viewElement = createInternDashboard();
+            break;
+          case 'doctor':
+            viewElement = createDoctorDashboard();
+            break;
+          case 'my_records':
+            viewElement = createMyRecordsPage();
+            break;
+          case 'my_profile':
+            viewElement = createMyProfilePage();
+            break;
+          case 'find_doctor':
+            viewElement = createFindDoctorPage();
+            break;
+          case 'my_appointments':
+            viewElement = createAppointmentsPage();
+            break;
+          default:
+             if (!isLoading) {
+              viewElement = createLoginScreen();
+              appRoot.appendChild(viewElement);
+            }
+            break;
+        }
+        if (viewElement) {
+          appRoot.appendChild(viewElement);
+        }
+
+      } else {
+        // ... (Partial re-render logic for doctor queue, etc.) ...
+        if (view === 'doctor' || view === 'intern') {
+          const queueList = document.getElementById('queueList');
+          if (queueList) {
+            const pendingCases = appState.analysisQueue.filter(c => c.status === 'pending_review');
+            queueList.innerHTML = pendingCases.length === 0
+              ? `<div class="p-6 text-center text-gray-500">No pending reviews.</div>`
+              : pendingCases.map(createAnalysisQueueItem).join('');
+          }
+          const reviewCount = document.getElementById('pendingReviewCount');
+          if (reviewCount) {
+            reviewCount.textContent = ` ${appState.analysisQueue.filter(c => c.status === 'pending_review').length} pending reviews.`;
+          }
+        }
+        
+        // Update notification bell in header
+        const notificationBell = document.getElementById('notification-bell');
+        if (notificationBell) {
+          const unreadCount = appState.notifications.filter(n => n.status === 'unread').length;
+          const redDot = notificationBell.querySelector('#notification-dot');
+          if (unreadCount > 0 && !redDot) {
+            notificationBell.insertAdjacentHTML('beforeend', `<span id="notification-dot" class="absolute top-0 right-0 block h-2 w-2 rounded-full bg-red-500 ring-2 ring-white"></span>`);
+          } else if (unreadCount === 0 && redDot) {
+            redDot.remove();
+          }
+        }
+      }
+
+      // Handle loading overlay
+      const loadingEl = document.getElementById('loading-overlay');
+      if (isLoading) {
+        if (!loadingEl) {
+          appRoot.appendChild(createLoadingSpinner());
+        }
+      } else {
+        if (loadingEl) {
+          loadingEl.remove();
+        }
+        const initialLoader = document.getElementById('initial-loader');
+        if (initialLoader) {
+          initialLoader.remove();
+        }
+      }
+      
+      // Handle error message
+      const errorEl = document.getElementById('error-message');
+      if (error) {
+        if (!errorEl) {
+          appRoot.appendChild(createErrorMessage(error, clearError));
+        } else {
+          // display the current error string (fix: previously referenced undefined `message`)
+          const span = errorEl.querySelector('span');
+          if (span) span.textContent = error;
+        }
+      } else {
+        if (errorEl) {
+          errorEl.remove();
+        }
+      }
+    }
+    
+    // --- Authentication ---
+    function detachAllListeners() {
+      if (analysisUnsubscribe) analysisUnsubscribe();
+      if (appointmentsUnsubscribe) appointmentsUnsubscribe();
+      if (notificationsUnsubscribe) notificationsUnsubscribe();
+      analysisUnsubscribe = null;
+      appointmentsUnsubscribe = null;
+      notificationsUnsubscribe = null;
+    }
+
+    onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        const userId = user.uid;
+        try {
+          const userDocPath = `artifacts/${appId}/users/${userId}`;
+          const userDocRef = doc(db, userDocPath);
+          const userDoc = await getDoc(userDocRef);
+          
+          if (userDoc.exists()) {
+            const userData = userDoc.data();
+            setState({ 
+              user: user, 
+              userId: userId, 
+              userRole: userData.role, 
+              userProfile: userData, 
+              view: userData.role, 
+              isLoading: false 
+            });
+            // Attach all relevant listeners for this user
+            attachAppointmentsListener(userId);
+            if (userData.role === 'doctor' || userData.role === 'intern') {
+              attachAnalysisListener();
+            }
+            if (userData.role === 'patient') {
+              attachNotificationsListener(userId);
+            }
+          } else {
+            console.warn("User document not found, logging out.");
+            await handleLogout();
+          }
+        } catch (e) {
+          console.error("Error fetching user role:", e);
+          renderError("Failed to fetch user profile.");
+          await handleLogout(); 
+        }
+      } else {
+        detachAllListeners();
+        setState({ 
+          user: null, userId: null, userRole: null, userProfile: null, 
+          view: 'login', isLoading: false, 
+          analysisQueue: [], patientRecords: [], doctors: [], appointments: [], notifications: []
+        });
+      }
+    });
+
+    async function handleRegister(email, password, role) {
+      setState({ isLoading: true, error: null });
+      try {
+        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        const user = userCredential.user;
+        const userId = user.uid;
+        
+        const userDocPath = `artifacts/${appId}/users/${userId}`;
+        const profileData = {
+          email: user.email,
+          role: role,
+          createdAt: new Date(),
+          firstName: '',
+          lastName: '',
+          phone: '',
+          dob: '',
+          address: '',
+          specialty: (role === 'doctor') ? 'General Medicine' : '',
+          isPublic: (role === 'doctor') ? false : false,
+        };
+        await setDoc(doc(db, userDocPath), profileData);
+        
+        // If doctor or intern, create public profile (allows patients to find them for appointments)
+        if (role === 'doctor' || role === 'intern') {
+          await updatePublicProfile(userId, profileData);
+        }
+        
+      } catch (e) {
+        console.error("Error registering:", e);
+        renderError(e.message);
+      }
+    }
+
+    async function handleLogin(email, password) {
+      setState({ isLoading: true, error: null });
+      try {
+        await signInWithEmailAndPassword(auth, email, password);
+      } catch (e) {
+        console.error("Error logging in:", e);
+        renderError(e.message);
+      }
+    }
+
+    async function handleLogout() {
+      setState({ isLoading: true });
+      try {
+        await signOut(auth);
+      } catch (e) {
+        console.error("Error logging out:", e);
+        renderError(e.message);
+      }
+    }
+
+    async function handleUpdateProfile(e) {
+      e.preventDefault();
+      setState({ isLoading: true, error: null });
+      
+      const formData = new FormData(e.target);
+      const updatedProfileData = {
+        firstName: formData.get('firstName') || '',
+        lastName: formData.get('lastName') || '',
+        phone: formData.get('phone') || '',
+        dob: formData.get('dob') || '',
+        address: formData.get('address') || '',
+        specialty: formData.get('specialty') || '',
+        isPublic: formData.get('isPublic') === 'on',
+      };
+
+      try {
+        const userDocPath = `artifacts/${appId}/users/${appState.userId}`;
+        const userDocRef = doc(db, userDocPath);
+        await updateDoc(userDocRef, updatedProfileData);
+        
+        // Update public profile if doctor or intern (allow interns to be discoverable for appointments)
+        if (appState.userRole === 'doctor' || appState.userRole === 'intern') {
+          await updatePublicProfile(appState.userId, updatedProfileData);
+        }
+        
+        setState({ 
+          isLoading: false, 
+          userProfile: { ...appState.userProfile, ...updatedProfileData } 
+        });
+        
+        // Show a non-blocking success message
+        const successMessage = document.createElement('div');
+        successMessage.className = "fixed top-5 right-5 bg-green-100 border border-green-400 text-green-700 px-4 py-3 rounded-lg z-50 shadow-lg";
+        successMessage.innerHTML = `<span>Profile Updated Successfully!</span>`;
+        appRoot.appendChild(successMessage);
+        setTimeout(() => successMessage.remove(), 3000);
+
+      } catch (err) {
+        console.error("Error updating profile:", err);
+        renderError("Failed to update profile.");
+      }
+    }
+    
+    // --- Public Profile Sync ---
+    async function updatePublicProfile(userId, profileData) {
+      const publicDocPath = `artifacts/${appId}/public_profiles/${userId}`;
+      const publicData = {
+        firstName: profileData.firstName,
+        lastName: profileData.lastName,
+        specialty: profileData.specialty,
+        isPublic: profileData.isPublic,
+        // include role so the public listing can distinguish interns from doctors
+        role: profileData.role || appState.userRole || 'doctor',
+      };
+      // SetDoc with merge:true will create or update
+      await setDoc(doc(db, publicDocPath), publicData, { merge: true });
+    }
+
+    // --- Firestore Listeners ---
+    function attachAnalysisListener() {
+      if (analysisUnsubscribe) analysisUnsubscribe();
+      const analysisCollectionPath = `artifacts/${appId}/public/data/analysisQueue`;
+      const q = query(
+        collection(db, analysisCollectionPath),
+        where("status", "==", "pending_review")
+      );
+      analysisUnsubscribe = onSnapshot(q, (querySnapshot) => {
+        const queue = [];
+        querySnapshot.forEach((doc) => {
+          queue.push({ id: doc.id, ...doc.data() });
+        });
+        queue.sort((a, b) => (b.createdAt?.toDate() || 0) - (a.createdAt?.toDate() || 0));
+        setState({ analysisQueue: queue });
+      }, (err) => {
+        console.error("Error listening to analysis queue:", err);
+        renderError("Failed to load analysis queue.");
+      });
+    }
+
+    function attachAppointmentsListener(userId) {
+      if (appointmentsUnsubscribe) appointmentsUnsubscribe();
+      const appointmentsCollectionPath = `artifacts/${appId}/appointments`;
+      
+      const roleField = appState.userRole === 'patient' ? 'patientId' : 'doctorId';
+      
+      const q = query(
+        collection(db, appointmentsCollectionPath),
+        where(roleField, "==", userId)
+      );
+      
+      appointmentsUnsubscribe = onSnapshot(q, (querySnapshot) => {
+        const appts = [];
+        querySnapshot.forEach((doc) => {
+          appts.push({ id: doc.id, ...doc.data() });
+        });
+        appts.sort((a, b) => (b.createdAt?.toDate() || 0) - (a.createdAt?.toDate() || 0));
+        setState({ appointments: appts });
+      }, (err) => {
+        console.error("Error listening to appointments:", err);
+        renderError("Failed to load appointments.");
+      });
+    }
+    
+    function attachNotificationsListener(userId) {
+      if (notificationsUnsubscribe) notificationsUnsubscribe();
+      const notificationsCollectionPath = `artifacts/${appId}/notifications`;
+      const q = query(
+        collection(db, notificationsCollectionPath),
+        where("patientId", "==", userId)
+      );
+      notificationsUnsubscribe = onSnapshot(q, (querySnapshot) => {
+        const notifs = [];
+        querySnapshot.forEach((doc) => {
+          notifs.push({ id: doc.id, ...doc.data() });
+        });
+        notifs.sort((a, b) => (b.createdAt?.toDate() || 0) - (a.createdAt?.toDate() || 0));
+        setState({ notifications: notifs });
+      }, (err) => {
+        console.error("Error listening to notifications:", err);
+        renderError("Failed to load notifications.");
+      });
+    }
+
+    // --- Fetch Patient Records (one-time) ---
+    async function fetchPatientRecords() {
+      if (!appState.userId) return;
+      setState({ isLoading: true });
+      const analysisCollectionPath = `artifacts/${appId}/public/data/analysisQueue`;
+      const q = query(
+        collection(db, analysisCollectionPath),
+        where("patientId", "==", appState.userId)
+      );
+      try {
+        const querySnapshot = await getDocs(q);
+        const records = [];
+        querySnapshot.forEach((doc) => {
+          records.push({ id: doc.id, ...doc.data() });
+        });
+        records.sort((a, b) => (b.createdAt?.toDate() || 0) - (a.createdAt?.toDate() || 0));
+        setState({ patientRecords: records, isLoading: false });
+      } catch (err) {
+        console.error("Error fetching patient records:", err);
+        renderError("Failed to load your medical records.");
+      }
+    }
+    
+    // --- Fetch Doctors (one-time) ---
+    async function fetchDoctors() {
+      setState({ isLoading: true });
+      const publicProfilesPath = `artifacts/${appId}/public_profiles`;
+      const q = query(
+        collection(db, publicProfilesPath),
+        where("isPublic", "==", true)
+      );
+      try {
+        const querySnapshot = await getDocs(q);
+        const doctorList = [];
+        querySnapshot.forEach((doc) => {
+          doctorList.push({ id: doc.id, ...doc.data() });
+        });
+        setState({ doctors: doctorList, isLoading: false });
+      } catch (err) {
+        console.error("Error fetching doctors:", err);
+        renderError("Failed to load doctor list.");
+      }
+    }
+    
+    // --- Navigation functions ---
+    function navigateToDashboard() { setState({ view: appState.userRole }); }
+    async function navigateToMyRecords() {
+      await fetchPatientRecords();
+      setState({ view: 'my_records' });
+    }
+    function navigateToMyProfile() { setState({ view: 'my_profile' }); }
+    async function navigateToFindDoctor() {
+      await fetchDoctors();
+      setState({ view: 'find_doctor' });
+    }
+    function navigateToMyAppointments() { setState({ view: 'my_appointments' }); }
+
+    // --- Main Workflows ---
+    
+    // Helper: convert a File (image) into an inlineData part for Gemini multimodal
+    function fileToGenerativePart(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const base64Data = String(reader.result || '').split(',')[1] || '';
+          resolve({ inlineData: { mimeType: file.type || 'image/jpeg', data: base64Data } });
+        };
+        reader.onerror = (e) => reject(e);
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // Helper: convert File -> base64 string (no data:<mime>;prefix)
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const dataUrl = String(reader.result || '');
+          const base64 = dataUrl.split(',')[1] || '';
+          resolve(base64);
+        };
+        reader.onerror = (e) => reject(e);
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // --- Toast utilities ---
+    function ensureToastContainer() {
+      let container = document.getElementById('toast-container');
+      if (!container) {
+        container = document.createElement('div');
+        container.id = 'toast-container';
+        container.className = 'fixed top-5 right-5 z-50 flex flex-col gap-3 items-end';
+        document.body.appendChild(container);
+      }
+      return container;
+    }
+
+    function showToast(message, type = 'info', opts = {}) {
+      const id = opts.id || `toast-${Date.now()}`;
+      const container = ensureToastContainer();
+      const el = document.createElement('div');
+      el.id = id;
+      const color = type === 'error' ? 'bg-red-100 border-red-400 text-red-700' : (type === 'success' ? 'bg-green-100 border-green-400 text-green-700' : 'bg-blue-50 border-blue-200 text-blue-700');
+      el.className = `${color} border px-4 py-3 rounded-lg shadow-md max-w-sm w-full`;
+      el.innerHTML = `<div class="flex items-start justify-between"><div class="flex-1 text-sm">${message}</div>${opts.persistent ? '' : `<button class="ml-3 text-xs text-gray-500" data-toast-close>Dismiss</button>`}</div>`;
+      container.appendChild(el);
+
+      if (!opts.persistent) {
+        const timeout = opts.timeout || 4000;
+        setTimeout(() => { removeToast(id); }, timeout);
+      }
+      container.querySelectorAll('[data-toast-close]').forEach(btn => btn.addEventListener('click', () => removeToast(id)));
+      return id;
+    }
+
+    function updateToast(id, message) {
+      const el = document.getElementById(id);
+      if (el) {
+        const inner = el.querySelector('div');
+        if (inner) inner.innerHTML = `<div class="flex items-start justify-between"><div class="flex-1 text-sm">${message}</div><button class="ml-3 text-xs text-gray-500" data-toast-close>Dismiss</button></div>`;
+        el.querySelectorAll('[data-toast-close]').forEach(btn => btn.addEventListener('click', () => removeToast(id)));
+      }
+    }
+
+    function removeToast(id) {
+      const el = document.getElementById(id);
+      if (el) el.remove();
+    }
+
+    async function handleSubmit(symptoms, imageFile) {
+      if (!symptoms && !imageFile) {
+        renderError("Please describe symptoms or upload an image.");
+        return;
+      }
+      setState({ isLoading: true, error: null });
+      // Disable submit button and show spinner
+      const submitBtn = document.querySelector('#symptomForm button[type="submit"]');
+      if (submitBtn) {
+        try { submitBtn.dataset.origHtml = submitBtn.innerHTML; } catch (e) {}
+        submitBtn.disabled = true;
+        submitBtn.classList.add('opacity-50', 'cursor-not-allowed');
+        // append spinner element instead of replacing the label
+        if (!submitBtn.querySelector('.submit-spinner')) {
+          const spinner = document.createElement('span');
+          spinner.className = 'submit-spinner ml-2 inline-block';
+          spinner.innerHTML = `<svg class="animate-spin -ml-1 mr-2 h-5 w-5 text-white inline-block" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path></svg>`;
+          submitBtn.appendChild(spinner);
+        }
+      }
+      try {
+        let imageUrl = ''; let imageName = '';
+        let aiAnalysis = null;
+
+        if (imageFile) {
+          // Upload image to Firebase Storage first (archive & patient view), then call server function with imageUrl
+          try {
+            const storagePath = `artifacts/${appId}/user_uploads/${appState.userId}/${Date.now()}_${imageFile.name}`;
+            const imageRef = ref(storage, storagePath);
+
+            // Show persistent upload toast and update with progress
+            const uploadToastId = showToast(`Uploading image... 0%`, 'info', { id: 'upload-toast', persistent: true });
+            try {
+              const uploadTask = uploadBytesResumable(imageRef, imageFile);
+              await new Promise((resolve, reject) => {
+                uploadTask.on('state_changed', (snap) => {
+                  const percent = Math.round((snap.bytesTransferred / snap.totalBytes) * 100 || 0);
+                  updateToast('upload-toast', `Uploading image... ${percent}%`);
+                }, (err) => {
+                  removeToast('upload-toast');
+                  reject(err);
+                }, async () => {
+                  try {
+                    imageUrl = await getDownloadURL(imageRef);
+                    imageName = imageFile.name;
+                    updateToast('upload-toast', 'Upload complete');
+                    setTimeout(() => removeToast('upload-toast'), 800);
+                    resolve();
+                  } catch (e) { removeToast('upload-toast'); reject(e); }
+                });
+              });
+            } catch (resumableErr) {
+              console.warn('uploadBytesResumable failed, falling back to uploadBytes:', resumableErr);
+              updateToast('upload-toast', 'Falling back to standard upload...');
+              try {
+                const snapshot = await uploadBytes(imageRef, imageFile);
+                imageUrl = await getDownloadURL(snapshot.ref);
+                imageName = imageFile.name;
+                updateToast('upload-toast', 'Upload complete');
+                setTimeout(() => removeToast('upload-toast'), 800);
+              } catch (fallbackErr) {
+                removeToast('upload-toast');
+                throw fallbackErr;
+              }
+            }
+          } catch (uploadErr) {
+            console.warn('Image upload failed (continuing):', uploadErr);
+            showToast('Image upload failed; proceeding without image', 'error');
+          }
+
+          // Call server-side analyzeImage with the imageUrl (if available)
+          try {
+            const submitToast = showToast('Submitting for AI analysis...', 'info');
+            const aiResult = await getAIAssessment(symptoms || '', imageUrl || null);
+            removeToast(submitToast);
+            aiAnalysis = (typeof aiResult === 'string') ? aiResult : JSON.stringify(aiResult);
+            showToast('AI analysis received and queued for review', 'success');
+          } catch (aiErr) {
+            console.error('Server AI call failed:', aiErr);
+            showToast('AI service failed. Please try again later.', 'error');
+            aiAnalysis = JSON.stringify({ preliminaryAnalysis: 'AI service failed. Please try again later.' });
+          }
+        } else {
+          // Text-only submissions: enqueue to Firestore for server-side processing
+          const textQueuePath = `artifacts/${appId}/ai_text_queue`;
+          await addDoc(collection(db, textQueuePath), {
+            patientId: appState.userId,
+            patientEmail: appState.user?.email || '',
+            symptoms: symptoms || '',
+            status: 'queued',
+            createdAt: new Date()
+          });
+
+          // Provide a placeholder aiAnalysis so the UI shows an entry immediately
+          aiAnalysis = JSON.stringify({
+            preliminaryAnalysis: "Text-only submission queued for server-side AI processing.",
+            topCondition: "Pending",
+            confidence: "N/A",
+            severity: "N/A",
+            recommendedAction: "Awaiting processing",
+            disclaimer: "Text has been queued for server-side processing."
+          });
+        }
+
+        const analysisData = {
+          symptoms: symptoms || '', imageUrl: imageUrl, imageName: imageName,
+          status: imageFile ? 'pending_review' : 'pending_processing',
+          patientId: appState.userId,
+          patientEmail: appState.user?.email || '',
+          createdAt: new Date(),
+          aiAnalysis: aiAnalysis,
+        };
+
+        const analysisCollectionPath = `artifacts/${appId}/public/data/analysisQueue`;
+        await addDoc(collection(db, analysisCollectionPath), analysisData);
+
+        setState({ isLoading: false, symptoms: '', imageFile: null, imagePreview: null });
+      } catch (err) {
+        console.error('Error submitting analysis:', err);
+        renderError(`Failed to submit analysis: ${err.message || err}`);
+      } finally {
+        // Restore submit button state
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+          try {
+            const spinner = submitBtn.querySelector('.submit-spinner');
+            if (spinner) spinner.remove();
+            if (submitBtn.dataset.origHtml) {
+              submitBtn.innerHTML = submitBtn.dataset.origHtml;
+              delete submitBtn.dataset.origHtml;
+            }
+          } catch (e) {
+            // best-effort restore
+            const spinner = submitBtn.querySelector('.submit-spinner');
+            if (spinner) spinner.remove();
+            submitBtn.innerHTML = 'Submit for AI Analysis';
+          }
+        }
+      }
+    }
+
+    async function getAIAssessment(text, imageFileOrUrl) {
+      // Call the server-side function analyzeImage. Support passing either a File (base64) or an imageUrl string.
+      const base = (typeof FUNCTIONS_BASE_URL !== 'undefined' && FUNCTIONS_BASE_URL) ? FUNCTIONS_BASE_URL.replace(/\/$/, '') : '';
+      const url = base ? `${base}/analyzeImage` : '/analyzeImage';
+
+      const body = { text: text || '' };
+      if (imageFileOrUrl) {
+        if (typeof imageFileOrUrl === 'string' && imageFileOrUrl.startsWith('http')) {
+          body.imageUrl = imageFileOrUrl;
+        } else {
+          // treat as File
+          try {
+            body.imageBase64 = await fileToBase64(imageFileOrUrl);
+            body.imageMime = imageFileOrUrl.type || 'image/jpeg';
+          } catch (err) {
+            console.error('Failed to convert image to base64', err);
+            throw new Error('Failed to read image file for server-side AI call.');
+          }
+        }
+      }
+
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new Error(`Server AI function error ${resp.status}: ${txt}`);
+      }
+
+      const data = await resp.json();
+      return data.analysis || data;
+    }
+
+    // Diagnostic helper: runs a sequence of checks to surface permission or network errors.
+    async function runDiagnostics() {
+      const id = showToast('Running diagnostics...', 'info', { id: 'diag-toast', persistent: true });
+      const results = { auth: null, firestore: null, storage: null, functions: null };
+      try {
+        // Auth check
+        const user = appState.user || (auth && auth.currentUser) || null;
+        results.auth = user ? { ok: true, uid: user.uid, email: user.email } : { ok: false, message: 'Not signed in' };
+
+        // Firestore write test
+        try {
+          const testDocPath = `artifacts/${appId}/debug/testWrite`;
+          await setDoc(doc(db, testDocPath), { ts: new Date(), uid: appState.userId || null }, { merge: true });
+          results.firestore = { ok: true };
+        } catch (fsErr) {
+          console.error('Firestore test write failed:', fsErr);
+          results.firestore = { ok: false, message: fsErr.message || String(fsErr), code: fsErr.code || null };
+        }
+
+        // Storage upload test
+        try {
+          const blob = new Blob([`debug test ${Date.now()}`], { type: 'text/plain' });
+          const storagePath = `artifacts/${appId}/debug/test-${Date.now()}.txt`;
+          const storageRef = ref(storage, storagePath);
+          const snap = await uploadBytes(storageRef, blob);
+          const dl = await getDownloadURL(snap.ref);
+          results.storage = { ok: true, url: dl };
+        } catch (stErr) {
+          console.error('Storage test upload failed:', stErr);
+          results.storage = { ok: false, message: stErr.message || String(stErr), code: stErr.code || null };
+        }
+
+        // Functions test (analyzeImage) — only if FUNCTIONS_BASE_URL set
+        try {
+          const fnBase = (typeof FUNCTIONS_BASE_URL !== 'undefined' && FUNCTIONS_BASE_URL) ? FUNCTIONS_BASE_URL.replace(/\/$/, '') : '';
+          const fnUrl = fnBase ? `${fnBase}/analyzeImage` : '/analyzeImage';
+          const resp = await fetch(fnUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'diagnostic test' }) });
+          const text = await resp.text();
+          if (!resp.ok) {
+            results.functions = { ok: false, status: resp.status, body: text };
+          } else {
+            let parsed = null;
+            try { parsed = JSON.parse(text); } catch (e) { parsed = text; }
+            results.functions = { ok: true, body: parsed };
+          }
+        } catch (fnErr) {
+          console.error('Functions call failed:', fnErr);
+          results.functions = { ok: false, message: fnErr.message || String(fnErr) };
+        }
+
+        // Summarize
+        let summary = [];
+        for (const k of Object.keys(results)) {
+          if (results[k] && results[k].ok) summary.push(`${k}: OK`);
+          else summary.push(`${k}: ERROR — ${results[k] && (results[k].message || results[k].body || results[k].status || 'unknown')}`);
+        }
+        removeToast('diag-toast');
+        showToast(`Diagnostics complete: ${summary.join(' | ')}`, results.firestore && results.firestore.ok && results.storage && results.storage.ok ? 'success' : 'error', { persistent: true, id: 'diag-result' });
+        console.log('Diagnostics results:', results);
+      } catch (err) {
+        console.error('Diagnostics unexpected error:', err);
+        removeToast('diag-toast');
+        showToast('Diagnostics failed: ' + (err.message || String(err)), 'error', { id: 'diag-result' });
+      }
+    }
+
+    async function handleMarkAsReviewed(caseId, patientId, doctorNote) {
+      setState({ isLoading: true });
+      try {
+        // 1. Update the case status
+        const docPath = `artifacts/${appId}/public/data/analysisQueue/${caseId}`;
+        const caseRef = doc(db, docPath);
+        await updateDoc(caseRef, { 
+          status: 'reviewed',
+          reviewedBy: appState.userId,
+          reviewedAt: new Date(),
+          doctorNote: doctorNote
+        });
+        
+        // 2. Create a notification for the patient
+        if (doctorNote && patientId) {
+          const notifCollectionPath = `artifacts/${appId}/notifications`;
+          await addDoc(collection(db, notifCollectionPath), {
+            patientId: patientId,
+            doctorId: appState.userId,
+            doctorName: (appState.userProfile && appState.userProfile.firstName) ? `${appState.userProfile.firstName} ${appState.userProfile.lastName}` : appState.user.email,
+            message: doctorNote,
+            caseId: caseId,
+            status: 'unread',
+            createdAt: new Date()
+          });
+        }
+        
+        setState({ isLoading: false });
+        const modal = document.getElementById('caseReviewModal');
+        if (modal) {
+          modal.remove();
+        }
+      } catch (err) {
+        console.error("Error updating document:", err);
+        renderError("Failed to mark as reviewed.");
+      }
+    }
+    
+    function handleReview(caseItem) {
+      const existingModal = document.getElementById('caseReviewModal');
+      if (existingModal) existingModal.remove();
+      appRoot.appendChild(createCaseReviewModal(caseItem, handleMarkAsReviewed));
+    }
+    
+    async function handleRequestAppointment(doctor) {
+      setState({ isLoading: true });
+      // FIX: Use fallback for patient name if profile is not set or loaded
+      const patientName = (appState.userProfile && appState.userProfile.firstName)
+        ? `${appState.userProfile.firstName} ${appState.userProfile.lastName}`
+        : appState.user.email; // Fallback to email
+        
+      if (!patientName) {
+        renderError("Could not find patient name. Please log in again.");
+        return;
+      }
+        
+      const doctorName = `${doctor.firstName} ${doctor.lastName}`;
+      const apptData = {
+        patientId: appState.userId,
+        patientName: patientName,
+        doctorId: doctor.id,
+        doctorName: doctorName,
+        doctorRole: doctor.role || 'doctor',
+        status: 'pending',
+        createdAt: new Date()
+      };
+      
+      try {
+        const apptCollectionPath = `artifacts/${appId}/appointments`;
+        await addDoc(collection(db, apptCollectionPath), apptData);
+        setState({ isLoading: false, view: 'my_appointments' });
+      } catch (err) {
+        console.error("Error requesting appointment:", err);
+        renderError("Failed to request appointment.");
+      }
+    }
+    
+    async function handleUpdateAppointmentStatus(apptId, newStatus) {
+      setState({ isLoading: true });
+      try {
+        const apptDocPath = `artifacts/${appId}/appointments/${apptId}`;
+        const apptRef = doc(db, apptDocPath);
+        const apptSnap = await getDoc(apptRef);
+        const apptData = apptSnap.exists() ? apptSnap.data() : null;
+        await updateDoc(apptRef, { status: newStatus });
+
+        // Notify patient of status change
+        try {
+          if (apptData && apptData.patientId) {
+            const notifCollectionPath = `artifacts/${appId}/notifications`;
+            await addDoc(collection(db, notifCollectionPath), {
+              patientId: apptData.patientId,
+              doctorId: appState.userId,
+              doctorName: (appState.userProfile && appState.userProfile.firstName) ? `${appState.userProfile.firstName} ${appState.userProfile.lastName}` : appState.user?.email,
+              message: `Your appointment request with ${apptData.doctorName || 'our staff'} has been ${newStatus}.`,
+              apptId: apptId,
+              status: 'unread',
+              createdAt: new Date()
+            });
+          }
+        } catch (notifErr) {
+          console.warn('Failed to create notification for appointment status change', notifErr);
+        }
+
+        setState({ isLoading: false });
+      } catch (err) {
+        console.error("Error updating appointment:", err);
+        renderError("Failed to update appointment.");
+      }
+    }
+    
+    async function handleMarkNotificationAsRead(notifId) {
+      try {
+        const notifDocPath = `artifacts/${appId}/notifications/${notifId}`;
+        await updateDoc(doc(db, notifDocPath), { status: 'read' });
+        // Optimistic update in UI
+        setState({
+          notifications: appState.notifications.map(n => 
+            n.id === notifId ? { ...n, status: 'read' } : n
+          )
+        });
+      } catch (err) {
+        console.error("Error marking notification as read:", err);
+        renderError("Failed to update notification.");
+      }
+    }
+
+
+    // --- UI Component Builders (HTML-in-JS) ---
+    
+    function createLoginScreen() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen flex items-center justify-center bg-gradient-to-br from-teal-400 to-blue-600 p-6";
+      let email = '';
+      let password = '';
+      let selectedRole = 'doctor';
+      let authMode = 'role_selection';
+      let isRegistering = false;
+      const container = document.createElement('div');
+      container.className = "w-full max-w-4xl flex bg-white rounded-2xl shadow-2xl overflow-hidden";
+      container.innerHTML = `
+        <div class="w-1/2 p-12 flex-col justify-center text-white bg-gradient-to-br from-blue-600 to-teal-500 hidden md:flex">
+          <div class="flex items-center space-x-2 mb-4">
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 18H3c-1.1 0-2-.9-2-2V8c0-1.1.9-2 2-2h4v12H5z"/><path d="M19 18h2c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-4v12h2z"/><path d="M12 22a2.5 2.5 0 0 1-2.5-2.5V1.5A2.5 2.5 0 0 1 12 4a2.5 2.5 0 0 1 2.5 2.5v15A2.5 2.5 0 0 1 12 22z"/></svg>
+            <span class="text-3xl font-bold">CareBridge1</span>
+          </div>
+          <h1 class="text-4xl font-bold mb-3">Advanced Healthcare with AI-Powered Telemedicine</h1>
+          <p class="text-lg text-blue-100 mb-8">
+            Transforming healthcare delivery with seamless telemedicine, AI-assisted diagnostics, and comprehensive health record management.
+          </p>
+        </div>
+      `;
+      const rightSide = document.createElement('div');
+      rightSide.className = "w-full md:w-1/2 p-12 bg-gray-50 flex flex-col justify-center";
+      const formContainer = document.createElement('div');
+      
+      function renderForm() {
+        formContainer.innerHTML = '';
+        let title, subtitle;
+        if (authMode !== 'role_selection') {
+          formContainer.innerHTML = `
+            <button id="backButton" class="flex items-center space-x-1 text-sm text-gray-500 hover:text-gray-800 mb-4">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+              <span>Back to role selection</span>
+            </button>
+          `;
+        }
+        if (authMode === 'role_selection') {
+          title = 'Welcome Back';
+          subtitle = 'Choose your role to continue your healthcare journey';
+          formContainer.innerHTML += `
+            <h2 class="text-3xl font-bold text-gray-800 mb-4">${title}</h2>
+            <p class="text-gray-600 mb-8">${subtitle}</p>
+            <div class="space-y-4">
+              <button id="patientRole" class="w-full flex items-center p-6 border-2 border-gray-200 rounded-lg shadow-sm hover:border-blue-500 hover:bg-blue-50 transition-colors">
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-blue-600"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>
+                <span class="text-xl font-semibold text-gray-700 ml-4">Patient</span>
+              </button>
+              <button id="doctorRole" class="w-full flex items-center p-6 border-2 border-gray-200 rounded-lg shadow-sm hover:border-teal-500 hover:bg-teal-50 transition-colors">
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-teal-600"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+                <span class="text-xl font-semibold text-gray-700 ml-4">Doctor</span>
+              </button>
+              <button id="internRole" class="w-full flex items-center p-6 border-2 border-gray-200 rounded-lg shadow-sm hover:border-purple-500 hover:bg-purple-50 transition-colors">
+                 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-purple-600"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+                <span class="text-xl font-semibold text-gray-700 ml-4">Intern</span>
+              </button>
+            </div>
+          `;
+          formContainer.querySelector('#patientRole').addEventListener('click', () => { authMode = 'patient_auth'; isRegistering = false; renderForm(); });
+          formContainer.querySelector('#doctorRole').addEventListener('click', () => { authMode = 'pro_auth'; isRegistering = false; renderForm(); });
+          formContainer.querySelector('#internRole').addEventListener('click', () => { authMode = 'pro_auth'; isRegistering = false; renderForm(); });
+        } else {
+          let buttonText, footerText, footerLinkText;
+          if (authMode === 'patient_auth') {
+            title = isRegistering ? 'Create Patient Account' : 'Welcome Back, Patient';
+            subtitle = isRegistering ? 'Register to access your health dashboard.' : 'Log in to continue your journey.';
+          } else {
+            title = isRegistering ? 'Professional Registration' : 'Professional Login';
+            subtitle = isRegistering ? 'Create your Doctor or Intern account.' : 'Doctor & Intern access.';
+          }
+          buttonText = isRegistering ? 'Register' : 'Sign In';
+          footerText = isRegistering ? 'Already have an account?' : "Don't have an account?";
+          footerLinkText = isRegistering ? 'Sign In' : 'Register';
+          formContainer.innerHTML += `
+            <h2 class="text-3xl font-bold text-gray-800 mb-4">${title}</h2>
+            <p class="text-gray-600 mb-8">${subtitle}</p>
+            <form id="authForm">
+              <div class="mb-4">
+                <label class="block text-gray-700 text-sm font-semibold mb-2" for="email">Email</label>
+                <input type="email" id="email" placeholder="you@example.com" value="${email}" class="w-full px-4 py-3 rounded-lg border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500" required />
+              </div>
+              <div class="mb-6">
+                <label class="block text-gray-700 text-sm font-semibold mb-2" for="password">Password</label>
+                <input type="password" id="password" placeholder="••••••••" value="${password}" class="w-full px-4 py-3 rounded-lg border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500" required />
+                ${!isRegistering ? `<a href="#" class="text-sm text-blue-600 hover:underline float-right mt-2">Forgot password?</a>` : ''}
+              </div>
+              ${(authMode === 'pro_auth' && isRegistering) ? `
+                <div class="mb-6">
+                  <label class="block text-gray-700 text-sm font-semibold mb-2" for="role">Your Role</label>
+                  <select id="role" class="w-full px-4 py-3 rounded-lg border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+                    <option value="doctor" ${selectedRole === 'doctor' ? 'selected' : ''}>Doctor</option>
+                    <option value="intern" ${selectedRole === 'intern' ? 'selected' : ''}>Intern</option>
+                  </select>
+                </div>
+              ` : ''}
+              <button type="submit" class="w-full bg-blue-600 text-white font-bold py-3 px-4 rounded-lg shadow-lg hover:bg-blue-700 transition-transform transform hover:scale-105">${buttonText}</button>
+              <p class="text-center text-sm text-gray-600 mt-6">
+                ${footerText}
+                <button type="button" id="toggleMode" class="font-semibold text-blue-600 hover:underline">${footerLinkText}</button>
+              </p>
+            </form>
+          `;
+          formContainer.querySelector('#authForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            if (isRegistering) {
+              const roleToRegister = authMode === 'patient_auth' ? 'patient' : selectedRole;
+              handleRegister(email, password, roleToRegister);
+            } else {
+              handleLogin(email, password);
+            }
+          });
+          formContainer.querySelector('#email').addEventListener('input', (e) => email = e.target.value);
+          formContainer.querySelector('#password').addEventListener('input', (e) => password = e.target.value);
+          if (authMode === 'pro_auth' && isRegistering) {
+            formContainer.querySelector('#role').addEventListener('change', (e) => selectedRole = e.target.value);
+          }
+          formContainer.querySelector('#toggleMode').addEventListener('click', () => { isRegistering = !isRegistering; renderForm(); });
+        }
+        const backButton = formContainer.querySelector('#backButton');
+        if (backButton) {
+          backButton.addEventListener('click', () => { authMode = 'role_selection'; renderForm(); });
+        }
+      }
+      renderForm();
+      rightSide.appendChild(formContainer);
+      container.appendChild(rightSide);
+      el.appendChild(container);
+      return el;
+    }
+
+    function createAppHeader() {
+      const el = document.createElement('header');
+      el.className = "bg-white shadow-md sticky top-0 z-10";
+      
+      const { user, userRole, userProfile, notifications } = appState;
+      const displayName = (userProfile && userProfile.firstName) 
+        ? `${userProfile.firstName} ${userProfile.lastName}` 
+        : (user?.email || 'User');
+      const initials = (userProfile && userProfile.firstName && userProfile.firstName.length > 0)
+        ? `${userProfile.firstName[0]}${userProfile.lastName?.[0] || ''}`.toUpperCase()
+        : displayName.substring(0, 2).toUpperCase();
+      
+      const unreadNotifs = notifications.filter(n => n.status === 'unread');
+      
+      el.innerHTML = `
+        <nav class="container mx-auto px-6 py-4 flex justify-between items-center">
+          <div class="flex items-center space-x-2">
+            <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-teal-500"><path d="M5 18H3c-1.1 0-2-.9-2-2V8c0-1.1.9-2 2-2h4v12H5z"/><path d="M19 18h2c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-4v12h2z"/><path d="M12 22a2.5 2.5 0 0 1-2.5-2.5V1.5A2.5 2.5 0 0 1 12 4a2.5 2.5 0 0 1 2.5 2.5v15A2.5 2.5 0 0 1 12 22z"/></svg>
+            <span class="text-2xl font-bold text-gray-700">CareBridge1</span>
+          </div>
+          <div class="flex items-center space-x-6">
+            <button id="dashboardLink" class="text-gray-600 hover:text-blue-600 font-medium">Dashboard</button>
+            ${userRole === 'patient' ? `<button id="myRecordsLink" class="text-gray-600 hover:text-blue-600 font-medium">My Records</button>` : ''}
+            ${userRole === 'patient' ? `<button id="findDoctorLink" class="text-gray-600 hover:text-blue-600 font-medium">Find a Doctor</button>` : ''}
+            <button id="myAppointmentsLink" class="text-gray-600 hover:text-blue-600 font-medium">My Appointments</button>
+            <button id="myProfileLink" class="text-gray-600 hover:text-blue-600 font-medium">My Profile</button>
+            
+            ${userRole === 'patient' ? `
+            <div class="relative">
+              <button id="notification-bell" class="text-gray-500 hover:text-gray-700 relative">
+                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+                ${unreadNotifs.length > 0 ? `<span id="notification-dot" class="absolute top-0 right-0 block h-2 w-2 rounded-full bg-red-500 ring-2 ring-white"></span>` : ''}
+              </button>
+              <div id="notification-dropdown" class="hidden absolute right-0 mt-2 w-80 bg-white rounded-lg shadow-xl overflow-hidden z-20">
+                <div class="p-4 font-semibold border-b">Notifications</div>
+                <div id="notification-list" class="max-h-64 overflow-y-auto">
+                  ${unreadNotifs.length === 0 ? `<p class="text-gray-500 text-sm p-4">No new notifications.</p>` :
+                    unreadNotifs.map(notif => `
+                      <div class="p-4 border-b border-gray-100 hover:bg-gray-50">
+                        <p class="font-semibold text-gray-800">Reply from ${notif.doctorName}</p>
+                        <p class="text-gray-600 text-sm truncate">${notif.message}</p>
+                        <button class="text-blue-600 text-sm font-medium mt-1" data-notif-id="${notif.id}">View and Mark as Read</button>
+                      </div>
+                    `).join('')
+                  }
+                </div>
+              </div>
+            </div>
+            ` : `
+            <button class="text-gray-500 hover:text-gray-700">
+              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            </button>
+            `}
+            
+            <div class="flex items-center space-x-3">
+              <div class="w-10 h-10 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center font-bold">
+                ${initials}
+              </div>
+              <span class="font-semibold text-gray-700 hidden md:inline">${displayName}</span>
+              <button id="logoutButton" class="ml-2 text-gray-500 hover:text-red-600" title="Log Out">
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+              </button>
+            </div>
+          </div>
+        </nav>
+      `;
+      
+      el.querySelector('#logoutButton').addEventListener('click', handleLogout);
+      el.querySelector('#dashboardLink').addEventListener('click', navigateToDashboard);
+      el.querySelector('#myProfileLink').addEventListener('click', navigateToMyProfile);
+      el.querySelector('#myAppointmentsLink').addEventListener('click', navigateToMyAppointments);
+      
+      if (userRole === 'patient') {
+        el.querySelector('#myRecordsLink').addEventListener('click', navigateToMyRecords);
+        el.querySelector('#findDoctorLink').addEventListener('click', navigateToFindDoctor);
+        
+        const bell = el.querySelector('#notification-bell');
+        const dropdown = el.querySelector('#notification-dropdown');
+        bell.addEventListener('click', () => {
+          dropdown.classList.toggle('hidden');
+        });
+        
+        dropdown.addEventListener('click', (e) => {
+          const button = e.target.closest('button[data-notif-id]');
+          if (button) {
+            handleMarkNotificationAsRead(button.dataset.notifId);
+            dropdown.classList.add('hidden');
+          }
+        });
+      }
+      return el;
+    }
+    
+    function createPatientDashboard() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-5xl mx-auto";
+      let activeTab = 'describe';
+      let symptoms = appState.symptoms;
+      let imageFile = appState.imageFile;
+      let imagePreview = appState.imagePreview;
+      
+      function renderPatientForm() {
+        container.innerHTML = `
+          <div class="flex items-center justify-between mb-8">
+            <h2 class="text-3xl font-bold text-gray-800">AI Symptom Checker</h2>
+            <div class="flex items-center space-x-2">
+              <button id="runDiagnosticsBtn" class="text-sm bg-yellow-100 text-yellow-800 px-3 py-2 rounded-md border border-yellow-200 hover:bg-yellow-200">Run Diagnostics</button>
+            </div>
+          </div>
+          <div class="bg-white rounded-lg shadow-lg p-6 mb-8">
+            <h3 class="text-xl font-semibold text-gray-800 mb-4">Voice to Text</h3>
+            <p class="text-gray-600 mb-4">Describe your symptoms by speaking. (This feature is a UI mockup).</p>
+            <button id="startRecordingBtn" class="flex items-center space-x-2 bg-teal-500 text-white px-5 py-3 rounded-lg font-semibold hover:bg-teal-600 transition-colors">
+              <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              <span>Start Recording</span>
+            </button>
+          </div>
+          <div class="bg-white rounded-lg shadow-lg">
+            <div class="flex border-b border-gray-200">
+              <button id="tabDescribe" class="flex-1 flex items-center justify-center space-x-2 py-4 px-6 font-semibold transition-colors ${activeTab === 'describe' ? 'border-b-4 border-blue-500 text-blue-600' : 'text-gray-500 hover:text-gray-700'}">
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
+                <span>Describe Symptoms</span>
+              </button>
+              <button id="tabUpload" class="flex-1 flex items-center justify-center space-x-2 py-4 px-6 font-semibold transition-colors ${activeTab === 'upload' ? 'border-b-4 border-blue-500 text-blue-600' : 'text-gray-500 hover:text-gray-700'}">
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+                <span>Upload Images</span>
+              </button>
+            </div>
+            <div class="p-8">
+              <form id="symptomForm">
+                <div id="formContent"></div>
+                <button type="submit" class="w-full mt-8 bg-blue-600 text-white text-lg font-semibold py-3 px-6 rounded-lg shadow-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">
+                  Submit for AI Analysis
+                </button>
+              </form>
+            </div>
+          </div>
+        `;
+        const formContent = container.querySelector('#formContent');
+        if (activeTab === 'describe') {
+          formContent.innerHTML = `
+            <div>
+              <label for="symptoms" class="block text-lg font-medium text-gray-700 mb-3">Describe your symptoms</label>
+              <textarea id="symptoms" rows="5" class="w-full p-3 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="e.g., 'I have a fever, headache, and a persistent cough...'"
+              >${symptoms}</textarea>
+            </div>
+          `;
+          container.querySelector('#symptoms').addEventListener('input', (e) => symptoms = e.target.value);
+        }
+        if (activeTab === 'upload') {
+          formContent.innerHTML = `
+            <div>
+              <label for="image" class="block text-lg font-medium text-gray-700 mb-3">Upload medical images for AI analysis</label>
+              <input type="file" id="image" accept="image/*" class="w-full p-3 border border-gray-300 rounded-lg file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100" />
+              <div id="imagePreviewContainer" class="mt-6"></div>
+            </div>
+          `;
+          const imageInput = container.querySelector('#image');
+          imageInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (file) {
+              imageFile = file;
+              imagePreview = URL.createObjectURL(file);
+              container.querySelector('#imagePreviewContainer').innerHTML = `<p class="text-md font-medium text-gray-700 mb-2">Image Preview:</p><img src="${imagePreview}" alt="Symptom preview" class="max-w-xs rounded-lg shadow-md" />`;
+            }
+          });
+          if (imagePreview) {
+            container.querySelector('#imagePreviewContainer').innerHTML = `<p class="text-md font-medium text-gray-700 mb-2">Image Preview:</p><img src="${imagePreview}" alt="Symptom preview" class="max-w-xs rounded-lg shadow-md" />`;
+          }
+        }
+        container.querySelector('#tabDescribe').addEventListener('click', () => { activeTab = 'describe'; renderPatientForm(); });
+        container.querySelector('#tabUpload').addEventListener('click', () => { activeTab = 'upload'; renderPatientForm(); });
+        container.querySelector('#symptomForm').addEventListener('submit', (e) => {
+          e.preventDefault();
+          setState({ symptoms, imageFile, imagePreview });
+          handleSubmit(symptoms, imageFile);
+        });
+
+        // Voice-to-text: wire the Start Recording button to Web Speech API
+        const startBtn = container.querySelector('#startRecordingBtn');
+        if (startBtn) {
+          let recognizing = false;
+          let recognition = null;
+          startBtn.addEventListener('click', async (ev) => {
+            ev.preventDefault();
+            // Feature detection
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SpeechRecognition) {
+              showToast('Speech recognition not supported in this browser.', 'error');
+              return;
+            }
+
+            if (!recognition) {
+              recognition = new SpeechRecognition();
+              recognition.lang = 'en-US';
+              recognition.interimResults = true;
+              recognition.maxAlternatives = 1;
+
+              recognition.addEventListener('result', (event) => {
+                let interim = '';
+                let final = '';
+                for (let i = event.resultIndex; i < event.results.length; ++i) {
+                  const res = event.results[i];
+                  if (res.isFinal) final += res[0].transcript;
+                  else interim += res[0].transcript;
+                }
+                // Append interim/final to symptoms variable and update textarea if present
+                symptoms = (symptoms || '') + (final || interim);
+                const ta = container.querySelector('#symptoms');
+                if (ta) ta.value = symptoms;
+              });
+
+              recognition.addEventListener('end', () => {
+                recognizing = false;
+                startBtn.querySelector('span').textContent = 'Start Recording';
+                startBtn.classList.remove('bg-red-600');
+                startBtn.classList.add('bg-teal-500');
+                updateToast('voice-toast', 'Recording stopped.');
+              });
+
+              recognition.addEventListener('error', (err) => {
+                console.error('Speech recognition error', err);
+                showToast('Speech recognition error: ' + (err.error || err.message || ''), 'error');
+                recognizing = false;
+                startBtn.querySelector('span').textContent = 'Start Recording';
+                startBtn.classList.remove('bg-red-600');
+                startBtn.classList.add('bg-teal-500');
+              });
+            }
+
+            if (!recognizing) {
+              try {
+                recognition.start();
+                recognizing = true;
+                startBtn.classList.remove('bg-teal-500');
+                startBtn.classList.add('bg-red-600');
+                startBtn.querySelector('span').textContent = 'Stop Recording';
+                showToast('Recording... Speak now.', 'info', { id: 'voice-toast', persistent: true });
+              } catch (e) {
+                console.error('Failed to start recognition', e);
+                showToast('Could not start speech recognition: ' + (e.message || e), 'error');
+              }
+            } else {
+              try {
+                recognition.stop();
+              } catch (e) {
+                console.warn('Recognition stop error', e);
+                recognition = null;
+                recognizing = false;
+                startBtn.querySelector('span').textContent = 'Start Recording';
+                startBtn.classList.remove('bg-red-600');
+                startBtn.classList.add('bg-teal-500');
+                removeToast('voice-toast');
+              }
+            }
+          });
+        }
+      }
+      renderPatientForm();
+      el.appendChild(container);
+      return el;
+    }
+    
+    function createInternDashboard() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const trainingModules = [
+        { title: "AI Diagnostic Interpretation", current: 15, total: 20, due: "10/5/2025" },
+        { title: "Telemedicine Best Practices", current: 13.5, total: 15, due: "25/4/2025" },
+        { title: "Electronic Health Records", current: 10, total: 25, due: "15/6/2025" },
+      ];
+      const { userProfile } = appState;
+      const displayName = (userProfile && userProfile.firstName) 
+        ? `${userProfile.firstName} ${userProfile.lastName}` 
+        : (userProfile?.email || 'Intern');
+      const initials = (userProfile && userProfile.firstName && userProfile.firstName.length > 0)
+        ? `${userProfile.firstName[0]}${userProfile.lastName?.[0] || ''}`.toUpperCase()
+        : displayName.substring(0, 2).toUpperCase();
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-7xl mx-auto";
+      // Build appointments summary for interns (interns act like doctors for appointments)
+      const appts = appState.appointments || [];
+      const pending = appts.filter(a => a.status === 'pending');
+      const confirmed = appts.filter(a => a.status === 'confirmed');
+
+      container.innerHTML = `
+        <h2 class="text-3xl font-bold text-gray-800 mb-8">Medical Intern Dashboard</h2>
+        <div class="flex flex-col lg:flex-row gap-8">
+          <div class="lg:w-1/4 w-full">
+            <div class="bg-gradient-to-br from-blue-500 to-purple-600 text-white rounded-2xl shadow-xl p-6 flex flex-col items-center text-center">
+              <div class="w-24 h-24 rounded-full bg-white flex items-center justify-center mb-4 ring-4 ring-blue-200">
+                <span class="text-4xl font-bold text-blue-600">${initials}</span>
+              </div>
+              <h3 class="text-2xl font-bold">${displayName}</h3>
+              <p class="text-blue-100">Medical Intern</p>
+              <p class="text-blue-200 text-sm">Training & Appointments</p>
+              <div class="grid grid-cols-1 gap-4 mt-8 w-full text-left">
+                <div class="bg-white text-gray-800 p-3 rounded-md">Pending Requests: <span class="font-bold">${pending.length}</span></div>
+                <div class="bg-white text-gray-800 p-3 rounded-md">Confirmed: <span class="font-bold">${confirmed.length}</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="lg:w-3/4 w-full space-y-6">
+            <div class="bg-white rounded-2xl shadow-lg p-8">
+              <h3 class="text-2xl font-semibold text-gray-800 mb-6">Pending Appointment Requests</h3>
+              <div id="internPendingAppts" class="space-y-4">
+                ${pending.length === 0 ? `<p class="text-gray-500">No pending requests.</p>` : pending.map(createAppointmentCard).join('')}
+              </div>
+            </div>
+            <div class="bg-white rounded-2xl shadow-lg p-8">
+              <h3 class="text-2xl font-semibold text-gray-800 mb-6">Confirmed Appointments</h3>
+              <div id="internConfirmedAppts" class="space-y-4">
+                ${confirmed.length === 0 ? `<p class="text-gray-500">No confirmed appointments.</p>` : confirmed.map(createAppointmentCard).join('')}
+              </div>
+            </div>
+            <div class="bg-white rounded-2xl shadow-lg p-8">
+              <h3 class="text-2xl font-semibold text-gray-800 mb-6">Training Progress</h3>
+              <p class="text-gray-600 mb-8">Track your medical training and education requirements</p>
+              <div class="space-y-8">
+                ${trainingModules.map(module => {
+                  const percentage = (module.current / module.total) * 100;
+                  return `
+                    <div>
+                      <div class="flex justify-between items-end mb-2">
+                        <h4 class="text-lg font-semibold text-gray-700">${module.title}</h4>
+                        <a href="#" class="text-blue-600 font-medium hover:underline">Continue</a>
+                      </div>
+                      <div class="w-full bg-gray-200 rounded-full h-2.5">
+                        <div class="bg-purple-500 h-2.5 rounded-full" style="width: ${percentage}%"></div>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+              <button class="mt-8 text-blue-600 font-semibold hover:underline">View All Training Modules</button>
+            </div>
+          </div>
+        </div>
+      `;
+      el.appendChild(container);
+      // Wire approve/decline buttons within the intern dashboard
+      el.addEventListener('click', (e) => {
+        const approveBtn = e.target.closest('.approve-appt-button');
+        const declineBtn = e.target.closest('.decline-appt-button');
+        if (approveBtn) {
+          handleUpdateAppointmentStatus(approveBtn.dataset.apptId, 'confirmed');
+        }
+        if (declineBtn) {
+          handleUpdateAppointmentStatus(declineBtn.dataset.apptId, 'declined');
+        }
+      });
+      return el;
+    }
+    
+    function createDoctorDashboard() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const { analysisQueue, userProfile } = appState;
+      const pendingCases = analysisQueue.filter(c => c.status === 'pending_review');
+      const displayName = (userProfile && userProfile.firstName) 
+        ? `Dr. ${userProfile.firstName} ${userProfile.lastName}` 
+        : (userProfile?.email || 'Doctor');
+      const initials = (userProfile && userProfile.firstName && userProfile.firstName.length > 0)
+        ? `${userProfile.firstName[0]}${userProfile.lastName?.[0] || ''}`.toUpperCase()
+        : displayName.substring(0, 2).toUpperCase();
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-7xl mx-auto";
+      container.innerHTML = `
+        <h2 class="text-3xl font-bold text-gray-800 mb-8">Doctor Dashboard</h2>
+        <div class="flex flex-col lg:flex-row gap-8">
+          <div class="lg:w-1/4 w-full">
+            <div class="bg-gradient-to-br from-teal-500 to-cyan-600 text-white rounded-2xl shadow-xl p-6 flex flex-col items-center text-center">
+              <div class="w-24 h-24 rounded-full bg-white flex items-center justify-center mb-4 ring-4 ring-teal-200">
+                <span class="text-4xl font-bold text-teal-600">${initials}</span>
+              </div>
+              <h3 class="text-2xl font-bold">${displayName}</h3>
+              <p class="text-teal-100">${userProfile?.specialty || 'General Medicine'}</p>
+              <p class="text-teal-200 text-sm">Verified Specialist</p>
+              <div class="grid grid-cols-3 gap-4 mt-8 w-full">
+                <div class="text-center"><p class="text-3xl font-bold">24</p><p class="text-sm text-teal-100">Patients</p></div>
+                <div class="text-center"><p class="text-3xl font-bold">120</p><p class="text-sm text-teal-100">Hours</p></div>
+                <div class="text-center"><p class="text-3xl font-bold">4.9</p><p class="text-sm text-teal-100">Rating</p></div>
+              </div>
+            </div>
+          </div>
+          <div class="lg:w-3/4 w-full">
+            <div class="bg-white rounded-2xl shadow-lg p-8">
+              <div class="flex justify-between items-center mb-6">
+                <h3 class="text-2xl font-semibold text-gray-800">AI Analysis Queue</h3>
+                <a href="#" class="text-blue-600 font-semibold hover:underline">View All</a>
+              </div>
+              <p class="text-gray-600 mb-8">
+                Verify AI-generated diagnoses to improve patient care. 
+                <span id="pendingReviewCount" class="font-semibold text-yellow-600"> ${pendingCases.length} pending reviews.</span>
+              </p>
+              <div id="queueList" class="space-y-4">
+                ${pendingCases.length === 0 ? `
+                  <div class="p-6 text-center text-gray-500">
+                    No pending reviews.
+                  </div>
+                ` : pendingCases.map(createAnalysisQueueItem).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+      el.appendChild(container);
+      el.querySelector('#queueList').addEventListener('click', (e) => {
+        const button = e.target.closest('.review-button');
+        if (button) {
+          const caseId = button.dataset.caseId;
+          const caseItem = appState.analysisQueue.find(c => c.id === caseId);
+          if (caseItem) {
+            handleReview(caseItem);
+          }
+        }
+      });
+      return el;
+    }
+
+    function createAnalysisQueueItem(caseItem) {
+      let parsedAI = {};
+      try { parsedAI = JSON.parse(caseItem.aiAnalysis || '{}'); } catch (e) {
+        parsedAI = { topCondition: "AI Error", confidence: "N/A", severity: "High" };
+      }
+      const timeAgo = (caseItem.createdAt?.toDate()?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) || '';
+      const patientDisplayName = caseItem.patientEmail || `Patient ${caseItem.patientId.substring(0, 4)}`;
+      const initials = patientDisplayName.substring(0, 2).toUpperCase();
+      return `
+        <div class="flex items-center justify-between p-5 bg-gray-50 rounded-lg border border-gray-200 hover:shadow-md">
+          <div class="flex items-center space-x-4">
+            <div class="w-12 h-12 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center font-bold">
+              ${initials}
+            </div>
+            <div>
+              <h4 class="text-lg font-semibold text-gray-800">${patientDisplayName}</h4>
+              <p class="text-gray-600">${caseItem.symptoms || "Image Analysis"} • ${timeAgo}</p>
+              <div class="flex items-center space-x-2 text-sm text-gray-700 mt-1">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-purple-500"><path d="M5 18H3c-1.1 0-2-.9-2-2V8c0-1.1.9-2 2-2h4v12H5z"/><path d="M19 18h2c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-4v12h2z"/><path d="M12 22a2.5 2.5 0 0 1-2.5-2.5V1.5A2.5 2.5 0 0 1 12 4a2.5 2.5 0 0 1 2.5 2.5v15A2.5 2.5 0 0 1 12 22z"/></svg>
+                <span>${parsedAI.topCondition || 'N/A'}</span>
+                <span class="font-semibold">${parsedAI.confidence || ''}</span>
+                ${(parsedAI.severity === 'High' || parsedAI.severity === 'Critical') ? 
+                  `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-red-500"><path d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>` : ''}
+              </div>
+            </div>
+          </div>
+          <button data-case-id="${caseItem.id}" class="review-button flex items-center space-x-2 bg-blue-500 text-white px-4 py-2 rounded-lg font-medium hover:bg-blue-600">
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>Review</span>
+          </button>
+        </div>
+      `;
+    }
+    
+    function createMyRecordsPage() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const { patientRecords } = appState;
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-5xl mx-auto";
+      container.innerHTML = `
+        <h2 class="text-3xl font-bold text-gray-800 mb-8">My Medical History</h2>
+        <div class="bg-white rounded-2xl shadow-lg p-8">
+          <div class="space-y-6">
+            ${patientRecords.length === 0 ? `
+              <div class="p-6 text-center text-gray-500">
+                You have no past submissions.
+              </div>
+            ` : patientRecords.map(createPatientRecordItem).join('')}
+          </div>
+        </div>
+      `;
+      el.appendChild(container);
+      return el;
+    }
+
+    function createPatientRecordItem(caseItem) {
+      let parsedAI = {};
+      try { parsedAI = JSON.parse(caseItem.aiAnalysis || '{}'); } catch (e) {
+        parsedAI = { topCondition: "AI Error", severity: "N/A" };
+      }
+      const date = (caseItem.createdAt?.toDate()?.toLocaleDateString()) || 'Unknown Date';
+      const status = caseItem.status === 'pending_review' ? 'Pending Review' : 'Reviewed';
+      const statusColor = caseItem.status === 'pending_review' ? 'bg-yellow-100 text-yellow-800' : 'bg-green-100 text-green-800';
+      return `
+        <div class="border border-gray-200 rounded-lg p-6 hover:shadow-md transition-shadow">
+          <div class="flex justify-between items-center mb-4">
+            <h3 class="text-xl font-semibold text-gray-800">${parsedAI.topCondition}</h3>
+            <span class="text-sm font-medium px-3 py-1 rounded-full ${statusColor}">${status}</span>
+          </div>
+          <p class="text-gray-600 mb-4">
+            <strong class="font-medium text-gray-700">Symptoms Submitted:</strong>
+            ${caseItem.symptoms || "Image Analysis"}
+          </p>
+          ${caseItem.doctorNote ? `
+            <div class="p-4 bg-blue-50 border border-blue-200 rounded-md mb-4">
+              <strong class="font-medium text-blue-800">Doctor's Note:</strong>
+              <p class="text-blue-700">${caseItem.doctorNote}</p>
+            </div>
+          ` : ''}
+          <div class="grid grid-cols-3 gap-4 p-4 bg-gray-50 rounded-md">
+            <div>
+              <label class="block text-sm font-medium text-gray-500">Date Submitted</label>
+              <p class="text-md font-semibold text-gray-800">${date}</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-gray-500">AI Severity</label>
+              <p class="text-md font-semibold text-gray-800">${parsedAI.severity}</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-gray-500">Recommended Action</label>
+              <p class="text-md font-semibold text-gray-800">${parsedAI.recommendedAction || 'N/A'}</p>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function createMyProfilePage() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const { userProfile, userRole } = appState;
+      const profile = userProfile || {}; 
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-3xl mx-auto";
+      container.innerHTML = `
+        <h2 class="text-3xl font-bold text-gray-800 mb-8">My Profile</h2>
+        <div class="bg-white rounded-2xl shadow-lg p-8">
+          <form id="profileForm" class="space-y-6">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <label for="firstName" class="block text-sm font-medium text-gray-700">First Name</label>
+                <input type="text" name="firstName" id="firstName" value="${profile.firstName || ''}" class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
+              </div>
+              <div>
+                <label for="lastName" class="block text-sm font-medium text-gray-700">Last Name</label>
+                <input type="text" name="lastName" id="lastName" value="${profile.lastName || ''}" class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
+              </div>
+            </div>
+            <div>
+              <label for="email" class="block text-sm font-medium text-gray-700">Email</label>
+              <input type="email" name="email" id="email" value="${profile.email || ''}" readonly class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm bg-gray-100 text-gray-500">
+            </div>
+            <div>
+              <label for="phone" class="block text-sm font-medium text-gray-700">Phone</label>
+              <input type="tel" name="phone" id="phone" value="${profile.phone || ''}" class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
+            </div>
+            ${userRole === 'patient' ? `
+            <div>
+              <label for="dob" class="block text-sm font-medium text-gray-700">Date of Birth</label>
+              <input type="date" name="dob" id="dob" value="${profile.dob || ''}" class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
+            </div>
+            <div>
+              <label for="address" class="block text-sm font-medium text-gray-700">Address</label>
+              <textarea name="address" id="address" rows="3" class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">${profile.address || ''}</textarea>
+            </div>
+            ` : ''}
+            ${userRole === 'doctor' || userRole === 'intern' ? `
+            <div>
+              <label for="specialty" class="block text-sm font-medium text-gray-700">Specialty</label>
+              <input type="text" name="specialty" id="specialty" value="${profile.specialty || ''}" class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500">
+            </div>
+            <div class="flex items-center">
+              <input type="checkbox" name="isPublic" id="isPublic" ${profile.isPublic ? 'checked' : ''} class="h-4 w-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500">
+              <label for="isPublic" class="ml-2 block text-sm text-gray-900">Make my profile public (allow patients to request appointments)</label>
+            </div>
+            ` : ''}
+            <div class="flex justify-end pt-4">
+              <button type="submit" class="bg-blue-600 text-white font-semibold py-2 px-6 rounded-lg shadow-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">
+                Update Profile
+              </button>
+            </div>
+          </form>
+        </div>
+      `;
+      container.querySelector('#profileForm').addEventListener('submit', handleUpdateProfile);
+      el.appendChild(container);
+      return el;
+    }
+    
+    function createFindDoctorPage() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const { doctors } = appState;
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-3xl mx-auto";
+      container.innerHTML = `
+        <h2 class="text-3xl font-bold text-gray-800 mb-4">Find a Doctor</h2>
+        <div class="flex items-center gap-4 mb-6">
+          <label class="text-sm text-gray-600">Filter:</label>
+          <select id="roleFilter" class="px-3 py-2 border rounded-md">
+            <option value="all">All</option>
+            <option value="doctor">Doctors</option>
+            <option value="intern">Interns</option>
+          </select>
+          <label class="ml-4 text-sm text-gray-600">Sort:</label>
+          <select id="roleSort" class="px-3 py-2 border rounded-md">
+            <option value="doctors_first">Doctors first</option>
+            <option value="interns_first">Interns first</option>
+          </select>
+        </div>
+        <div class="bg-white rounded-2xl shadow-lg p-8">
+          <div id="doctorList" class="space-y-4">
+            ${doctors.length === 0 ? `
+              <div class="p-6 text-center text-gray-500">
+                No doctors are currently available for appointments.
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      `;
+      // initial render
+      const renderList = () => {
+        const listEl = container.querySelector('#doctorList');
+        if (!listEl) return;
+        const filter = (container.querySelector('#roleFilter')?.value) || 'all';
+        const sort = (container.querySelector('#roleSort')?.value) || 'doctors_first';
+        let items = (appState.doctors || []).slice();
+        if (filter !== 'all') items = items.filter(d => (d.role || 'doctor') === filter);
+        items.sort((a, b) => {
+          const aRole = a.role || 'doctor';
+          const bRole = b.role || 'doctor';
+          if (sort === 'doctors_first') {
+            if (aRole === bRole) return (a.lastName || '').localeCompare(b.lastName || '');
+            if (aRole === 'doctor') return -1;
+            if (bRole === 'doctor') return 1;
+            return 0;
+          } else {
+            if (aRole === bRole) return (a.lastName || '').localeCompare(b.lastName || '');
+            if (aRole === 'intern') return -1;
+            if (bRole === 'intern') return 1;
+            return 0;
+          }
+        });
+        if (items.length === 0) {
+          listEl.innerHTML = `<div class="p-6 text-center text-gray-500">No providers match your filter.</div>`;
+        } else {
+          listEl.innerHTML = items.map(createDoctorCard).join('');
+        }
+      };
+      // wire controls
+      setTimeout(() => {
+        const f = container.querySelector('#roleFilter');
+        const s = container.querySelector('#roleSort');
+        if (f) f.addEventListener('change', renderList);
+        if (s) s.addEventListener('change', renderList);
+        // initial list render
+        renderList();
+      }, 0);
+      el.appendChild(container);
+      el.addEventListener('click', (e) => {
+        const button = e.target.closest('.request-appt-button');
+        if (button) {
+          const doctorId = button.dataset.doctorId;
+          const doctor = appState.doctors.find(d => d.id === doctorId);
+          if (doctor) {
+            handleRequestAppointment(doctor);
+          }
+        }
+      });
+      return el;
+    }
+    
+    function createDoctorCard(doctor) {
+      const initials = (doctor.firstName && doctor.firstName.length > 0)
+        ? `${doctor.firstName[0]}${doctor.lastName?.[0] || ''}`.toUpperCase()
+        : (doctor.role === 'intern' ? 'IN' : 'DR');
+      const isIntern = doctor.role === 'intern';
+      const titlePrefix = isIntern ? 'Intern' : 'Dr.';
+      const badge = isIntern
+        ? `<span title="Intern: supervised trainee; may be supervised by doctors" class="ml-2 inline-block px-2 py-0.5 text-xs font-semibold bg-purple-100 text-purple-700 rounded-full">Intern</span>`
+        : `<span title="Doctor: fully qualified physician" class="ml-2 inline-block px-2 py-0.5 text-xs font-semibold bg-teal-100 text-teal-700 rounded-full">Doctor</span>`;
+      const avatarBg = isIntern ? 'bg-purple-100 text-purple-600' : 'bg-teal-100 text-teal-600';
+      return `
+        <div class="flex items-center justify-between p-5 bg-gray-50 rounded-lg border border-gray-200 hover:shadow-md">
+          <div class="flex items-center space-x-4">
+            <div class="w-12 h-12 rounded-full ${avatarBg} flex items-center justify-center font-bold">
+              ${initials}
+            </div>
+            <div>
+              <h4 class="text-lg font-semibold text-gray-800">${titlePrefix} ${doctor.firstName} ${doctor.lastName}
+                ${badge}
+              </h4>
+              <p class="text-gray-600">${doctor.specialty || ''}</p>
+            </div>
+          </div>
+          <div class="flex items-center space-x-3">
+            <button
+              data-doctor-id="${doctor.id}"
+              class="request-appt-button flex items-center space-x-2 bg-blue-500 text-white px-4 py-2 rounded-lg font-medium hover:bg-blue-600"
+            >
+              <span>Request Appointment</span>
+            </button>
+            <!-- small help icon for badge tooltip (accessible) -->
+          </div>
+        </div>
+      `;
+    }
+    
+    function createAppointmentsPage() {
+      const el = document.createElement('div');
+      el.className = "min-h-screen bg-gray-100";
+      const header = createAppHeader();
+      el.appendChild(header);
+      const { appointments, userRole } = appState;
+      const container = document.createElement('div');
+      container.className = "p-6 max-w-5xl mx-auto";
+      
+      const pending = appointments.filter(a => a.status === 'pending');
+      const confirmed = appointments.filter(a => a.status === 'confirmed');
+      const declined = appointments.filter(a => a.status === 'declined');
+      
+      container.innerHTML = `
+        <h2 class="text-3xl font-bold text-gray-800 mb-8">My Appointments</h2>
+        <div class="space-y-8">
+          ${userRole === 'doctor' ? `
+            <div class="bg-white rounded-2xl shadow-lg p-8">
+              <h3 class="text-2xl font-semibold text-gray-800 mb-6">Pending Requests</h3>
+              <div class="space-y-4">
+                ${pending.length === 0 ? `<p class="text-gray-500">No pending requests.</p>` : pending.map(createAppointmentCard).join('')}
+              </div>
+            </div>
+          ` : ''}
+          <div class="bg-white rounded-2xl shadow-lg p-8">
+            <h3 class="text-2xl font-semibold text-gray-800 mb-6">Upcoming Appointments</h3>
+            <div class="space-y-4">
+              ${confirmed.length === 0 ? `<p class="text-gray-500">No upcoming appointments.</p>` : confirmed.map(createAppointmentCard).join('')}
+            </div>
+          </div>
+          <div class="bg-white rounded-2xl shadow-lg p-8">
+            <h3 class="text-2xl font-semibold text-gray-800 mb-6">${userRole === 'patient' ? 'Pending & Past' : 'Past'} Appointments</h3>
+            <div class="space-y-4">
+              ${(pending.length === 0 && declined.length === 0 && userRole === 'patient') ? `<p class="text-gray-500">No pending or past appointments.</p>` : ''}
+              ${(pending.length > 0 && userRole === 'patient') ? pending.map(createAppointmentCard).join('') : ''}
+              ${declined.length > 0 ? declined.map(createAppointmentCard).join('') : ''}
+            </div>
+          </div>
+        </div>
+      `;
+      el.appendChild(container);
+      
+      el.addEventListener('click', (e) => {
+        const approveBtn = e.target.closest('.approve-appt-button');
+        const declineBtn = e.target.closest('.decline-appt-button');
+        if (approveBtn) {
+          handleUpdateAppointmentStatus(approveBtn.dataset.apptId, 'confirmed');
+        }
+        if (declineBtn) {
+          handleUpdateAppointmentStatus(declineBtn.dataset.apptId, 'declined');
+        }
+      });
+      
+      return el;
+    }
+    
+    function createAppointmentCard(appt) {
+      const { userRole } = appState;
+      const date = (appt.createdAt?.toDate()?.toLocaleDateString()) || 'Unknown Date';
+      const otherPartyName = userRole === 'patient' ? appt.doctorName : appt.patientName;
+      const title = userRole === 'patient' ? `Appointment with ${otherPartyName}` : `Appointment with ${otherPartyName}`;
+      
+      let statusText, statusColor, actions;
+      switch(appt.status) {
+        case 'pending':
+          statusText = 'Pending';
+          statusColor = 'bg-yellow-100 text-yellow-800';
+          actions = (userRole === 'doctor' || userRole === 'intern') ? `
+            <div class="flex space-x-2">
+              <button data-appt-id="${appt.id}" class="decline-appt-button text-sm bg-red-100 text-red-700 px-3 py-1 rounded-md hover:bg-red-200">Decline</button>
+              <button data-appt-id="${appt.id}" class="approve-appt-button text-sm bg-green-100 text-green-700 px-3 py-1 rounded-md hover:bg-green-200">Approve</button>
+            </div>
+          ` : '';
+          break;
+        case 'confirmed':
+          statusText = 'Confirmed';
+          statusColor = 'bg-green-100 text-green-800';
+          actions = `<button class="text-sm bg-blue-100 text-blue-700 px-3 py-1 rounded-md hover:bg-blue-200">Join Call</button>`;
+          break;
+        case 'declined':
+          statusText = 'Declined';
+          statusColor = 'bg-red-100 text-red-800';
+          actions = '';
+          break;
+      }
+      
+      // provider role badge (if present)
+      const providerRole = appt.doctorRole || appt.providerRole || 'doctor';
+      const providerBadge = providerRole === 'intern'
+        ? `<span class="ml-2 inline-block px-2 py-0.5 text-xs font-semibold bg-purple-100 text-purple-700 rounded-full">Intern</span>`
+        : `<span class="ml-2 inline-block px-2 py-0.5 text-xs font-semibold bg-teal-100 text-teal-700 rounded-full">Doctor</span>`;
+
+      return `
+        <div class="flex items-center justify-between p-5 bg-gray-50 rounded-lg border border-gray-200">
+          <div>
+            <h4 class="text-lg font-semibold text-gray-800">${title} ${userRole === 'patient' ? providerBadge : ''}</h4>
+            <p class="text-gray-600">Requested on ${date}</p>
+            <span class="text-sm font-medium px-3 py-1 rounded-full ${statusColor} mt-2 inline-block">${statusText}</span>
+          </div>
+          <div class="flex items-center space-x-2">
+            ${actions}
+          </div>
+        </div>
+      `;
+    }
+
+    // --- Utility Component Builders ---
+    
+    function createCaseReviewModal(caseItem, onApprove) {
+      const el = document.createElement('div');
+      el.id = "caseReviewModal";
+      el.className = "fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4";
+      const { symptoms, imageUrl, aiAnalysis } = caseItem;
+      let parsedAI = {};
+      try { parsedAI = JSON.parse(aiAnalysis || '{}'); } catch (e) {
+        parsedAI = { 
+          severity: "N/A", topCondition: "AI Error", confidence: "N/A",
+          preliminaryAnalysis: "Could not parse AI response.",
+          recommendedAction: "Review manually.",
+          disclaimer: "AI response was corrupted."
+        };
+      }
+      
+      let doctorNote = '';
+
+      el.innerHTML = `
+        <div class="bg-white rounded-lg shadow-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto">
+          <div class="flex justify-between items-center p-6 border-b border-gray-200">
+            <h3 class="text-2xl font-bold text-gray-800">Review AI Analysis</h3>
+            <button id="closeModal" class="text-gray-400 hover:text-gray-600">
+              <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+            </button>
+          </div>
+          <div class="p-6 grid md:grid-cols-2 gap-6">
+            <div class="col-span-1 space-y-4">
+              <h4 class="text-lg font-semibold text-gray-700">Patient-Submitted Info</h4>
+              <div>
+                <label class="block text-sm font-medium text-gray-500">Symptoms</label>
+                <p class="p-3 bg-gray-50 rounded-md border border-gray-200 min-h-[100px]">${symptoms || "No symptoms described."}</p>
+              </div>
+              ${imageUrl ? `
+                <div>
+                  <label class="block text-sm font-medium text-gray-500 mb-2">Submitted Image</label>
+                  <img src="${imageUrl}" alt="Patient submission" class="rounded-lg shadow-md w-full object-contain" />
+                </div>
+              ` : `
+                <div>
+                  <label class="block text-sm font-medium text-gray-500 mb-2">Submitted Image</label>
+                  <p class="p-3 bg-gray-50 rounded-md border border-gray-200 text-gray-500">No image submitted.</p>
+                </div>
+              `}
+            </div>
+            <div class="col-span-1 space-y-4 bg-blue-50 p-4 rounded-lg border border-blue-200">
+              <h4 class="text-lg font-semibold text-blue-800">AI-Generated Analysis</h4>
+              <div class="bg-white p-3 rounded-md shadow-sm">
+                <label class="block text-sm font-medium text-gray-500">Severity</label>
+                <p class="text-xl font-bold text-gray-800">${parsedAI.severity || 'N/A'}</p>
+              </div>
+              <div class="bg-white p-3 rounded-md shadow-sm">
+                <label class="block text-sm font-medium text-gray-500">Top Potential Condition</label>
+                <p class="text-lg font-semibold text-gray-800">${parsedAI.topCondition || 'N/A'} (${parsedAI.confidence || 'N/A'})</p>
+              </div>
+              <div class="bg-white p-3 rounded-md shadow-sm">
+                <label class="block text-sm font-medium text-gray-500">Preliminary Analysis</label>
+                <p class="text-gray-700">${parsedAI.preliminaryAnalysis || 'N/A'}</p>
+              </div>
+              <div class="bg-white p-3 rounded-md shadow-sm">
+                <label class="block text-sm font-medium text-gray-500">Recommended Action</label>
+                <p class="text-lg font-semibold text-gray-800">${parsedAI.recommendedAction || 'N/A'}</p>
+              </div>
+              <div class="bg-red-50 border border-red-200 p-3 rounded-md text-red-800 text-sm">
+                <p class="font-semibold">Disclaimer:</p>
+                <p>${parsedAI.disclaimer || 'N/A'}</p>
+              </div>
+            </div>
+          </div>
+          <!-- NEW: Doctor's Note -->
+          <div class="p-6 border-t">
+            <label for="doctorNote" class="block text-lg font-semibold text-gray-700 mb-3">Doctor's Note to Patient</label>
+            <textarea id="doctorNote" rows="3" class="w-full p-3 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="e.g., 'The AI analysis looks correct. Please rest and hydrate. Follow up if symptoms worsen.'"></textarea>
+          </div>
+          <div class="p-6 bg-gray-50 border-t border-gray-200 flex justify-end space-x-4">
+            <button id="cancelModal" class="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-medium hover:bg-gray-300">
+              Cancel
+            </button>
+            <button id="approveButton" class="bg-green-500 text-white px-6 py-2 rounded-lg font-medium hover:bg-green-600 shadow">
+              Send Note & Mark as Reviewed
+            </button>
+          </div>
+        </div>
+      `;
+      
+      const closeModal = () => el.remove();
+      el.querySelector('#closeModal').addEventListener('click', closeModal);
+      el.querySelector('#cancelModal').addEventListener('click', closeModal);
+      el.querySelector('#doctorNote').addEventListener('input', (e) => doctorNote = e.target.value);
+      el.querySelector('#approveButton').addEventListener('click', () => {
+        onApprove(caseItem.id, caseItem.patientId, doctorNote);
+      });
+      return el;
+    }
+
+    function createLoadingSpinner() {
+      const el = document.createElement('div');
+      el.id = "loading-overlay";
+      el.className = "fixed inset-0 bg-white bg-opacity-75 flex items-center justify-center z-50";
+      el.innerHTML = `<div class="w-16 h-16 border-4 border-teal-500 border-t-transparent rounded-full animate-spin"></div>`;
+      return el;
+    }
+
+    function createErrorMessage(message, clearError) {
+      const el = document.createElement('div');
+      el.id = "error-message";
+      el.className = "fixed top-5 right-5 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded-lg z-50 shadow-lg";
+      el.setAttribute('role', 'alert');
+      el.innerHTML = `
+        <strong class="font-bold">Error: </strong>
+        <span class="block sm:inline">${message}</span>
+        <button id="closeError" class="absolute top-0 bottom-0 right-0 px-4 py-3">
+          <svg class="h-6 w-6 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
+      `;
+      el.querySelector('#closeError').addEventListener('click', clearError);
+      return el;
+    }
+
+    // --- Initial Render ---
+    // The onAuthStateChanged listener will trigger the first render
+    
+  </script>
+</head>
+<body class="bg-gray-100">
+  <!-- Main application container -->
+  <div id="app">
+    <!-- App content will be rendered here by JavaScript -->
+    <!-- Initial loading state -->
+    <div class="fixed inset-0 bg-white bg-opacity-75 flex items-center justify-center z-50" id="initial-loader">
+      <div class="w-16 h-16 border-4 border-teal-500 border-t-transparent rounded-full animate-spin"></div>
+    </div>
+  </div>
+</body>
+</html>
